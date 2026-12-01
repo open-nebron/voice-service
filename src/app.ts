@@ -12,8 +12,10 @@ import { CallsRepository } from './db/repositories/calls.js';
 import { CallParticipantsRepository } from './db/repositories/call-participants.js';
 import { EventsPublisher } from './modules/events/publisher.js';
 import { CallsService } from './modules/calls/service.js';
+import { SpaceVoiceService } from './modules/spaces/space-voice.service.js';
 import { CallTimeoutJob } from './jobs/call-timeout.js';
 import { CallReconcileJob } from './jobs/call-reconcile.js';
+import { startSpaceVoiceMonitor } from './jobs/space-voice-monitor.js';
 import { healthRoutes } from './routes/health.js';
 import { callsRoutes } from './routes/calls.js';
 import { internalRoutes } from './routes/internal.js';
@@ -29,6 +31,7 @@ declare module 'fastify' {
     callParticipantsRepo: CallParticipantsRepository;
     eventsPublisher: EventsPublisher;
     callsService: CallsService;
+    spaceVoiceService: SpaceVoiceService;
     callTimeoutJob: CallTimeoutJob;
     callReconcileJob: CallReconcileJob;
   }
@@ -115,11 +118,19 @@ export async function buildApp(
   const callsService =
     options.callsService ||
     new CallsService(callsRepo, callParticipantsRepo, app.redis, eventsPublisher, app.livekit, cfg);
+  const spaceVoiceService = new SpaceVoiceService(
+    app.redis,
+    app.livekit,
+    eventsPublisher,
+    cfg,
+    app.log
+  );
 
   app.decorate('callsRepo', callsRepo);
   app.decorate('callParticipantsRepo', callParticipantsRepo);
   app.decorate('eventsPublisher', eventsPublisher);
   app.decorate('callsService', callsService);
+  app.decorate('spaceVoiceService', spaceVoiceService);
 
   // Background missed calls timeout job
   const callTimeoutJob = new CallTimeoutJob(
@@ -152,9 +163,15 @@ export async function buildApp(
     callReconcileJob.start();
   }
 
+  const spaceVoiceTimer =
+    cfg.NODE_ENV !== 'test' ? startSpaceVoiceMonitor(app, 10_000) : null;
+
   app.addHook('onClose', async () => {
     callTimeoutJob.stop();
     callReconcileJob.stop();
+    if (spaceVoiceTimer) {
+      clearInterval(spaceVoiceTimer);
+    }
   });
 
   // Register rate limiting

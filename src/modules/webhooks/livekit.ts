@@ -1,9 +1,11 @@
 import type { Redis } from 'ioredis';
 import type { FastifyBaseLogger } from 'fastify';
 import { WebhookReceiver, type WebhookEvent, type RoomServiceClient } from 'livekit-server-sdk';
+import { TrackSource } from '@livekit/protocol';
 import type { Config } from '../../config.js';
 import type { CallsRepository } from '../../db/repositories/calls.js';
 import type { EventsPublisher } from '../events/publisher.js';
+import { parseSpaceRoomName, type SpaceVoiceService } from '../spaces/space-voice.service.js';
 import {
   handleRoomStarted,
   handleRoomFinished,
@@ -18,6 +20,7 @@ export class LiveKitWebhookService {
   private readonly eventsPublisher: EventsPublisher;
   private readonly roomService: RoomServiceClient;
   private readonly logger: FastifyBaseLogger;
+  private readonly spaceVoiceService?: SpaceVoiceService;
 
   constructor(
     config: Config,
@@ -26,7 +29,8 @@ export class LiveKitWebhookService {
     eventsPublisher: EventsPublisher,
     roomService: RoomServiceClient,
     logger: FastifyBaseLogger,
-    receiver?: WebhookReceiver
+    receiver?: WebhookReceiver,
+    spaceVoiceService?: SpaceVoiceService
   ) {
     this.receiver =
       receiver || new WebhookReceiver(config.LIVEKIT_API_KEY, config.LIVEKIT_API_SECRET);
@@ -35,6 +39,7 @@ export class LiveKitWebhookService {
     this.eventsPublisher = eventsPublisher;
     this.roomService = roomService;
     this.logger = logger;
+    this.spaceVoiceService = spaceVoiceService;
   }
 
   async verifyAndParse(rawBody: string, authHeader?: string): Promise<WebhookEvent> {
@@ -42,6 +47,78 @@ export class LiveKitWebhookService {
   }
 
   async processEvent(event: WebhookEvent): Promise<void> {
+    const spaceRoom = parseSpaceRoomName(event.room?.name);
+    if (spaceRoom && this.spaceVoiceService) {
+      const uid = event.participant?.identity;
+      if (uid) {
+        const track = (event as any).track;
+        const isCam =
+          track?.source === TrackSource.CAMERA ||
+          track?.source === 'CAMERA' ||
+          track?.source === TrackSource.SCREEN_SHARE ||
+          track?.source === 'SCREEN_SHARE';
+        const isMic = track?.source === TrackSource.MICROPHONE || track?.source === 'MICROPHONE';
+
+        const evtName = event.event as string;
+        switch (evtName) {
+          case 'participant_joined':
+            await this.spaceVoiceService.updateParticipantState(
+              spaceRoom.spaceId,
+              spaceRoom.channelId,
+              uid,
+              { seenInLivekit: true }
+            );
+            return;
+          case 'participant_left':
+            await this.spaceVoiceService.leaveSpaceChannel(
+              spaceRoom.spaceId,
+              spaceRoom.channelId,
+              uid
+            );
+            return;
+          case 'track_published':
+            await this.spaceVoiceService.updateParticipantState(
+              spaceRoom.spaceId,
+              spaceRoom.channelId,
+              uid,
+              {
+                ...(isMic ? { muted: Boolean(track?.muted) } : {}),
+                ...(isCam ? { video: !track?.muted } : {}),
+              }
+            );
+            return;
+          case 'track_unpublished':
+            await this.spaceVoiceService.updateParticipantState(
+              spaceRoom.spaceId,
+              spaceRoom.channelId,
+              uid,
+              {
+                ...(isMic ? { muted: true } : {}),
+                ...(isCam ? { video: false } : {}),
+              }
+            );
+            return;
+          case 'track_muted':
+          case 'track_unmuted': {
+            const mutedFlag = evtName === 'track_muted';
+            await this.spaceVoiceService.updateParticipantState(
+              spaceRoom.spaceId,
+              spaceRoom.channelId,
+              uid,
+              {
+                ...(isMic ? { muted: mutedFlag } : {}),
+                ...(isCam ? { video: !mutedFlag } : {}),
+              }
+            );
+            return;
+          }
+          default:
+            return;
+        }
+      }
+      return;
+    }
+
     switch (event.event) {
       case 'room_started':
         await handleRoomStarted(event, this.logger);

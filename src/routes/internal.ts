@@ -1,9 +1,20 @@
 import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
-import { canConnectVoice, canSpeak, canView, parsePermissions } from '@nebron/permissions';
-import { AppError, ForbiddenError } from '../lib/errors.js';
+import { AppError } from '../lib/errors.js';
 
 const joinSpaceVoiceBodySchema = z.object({
+  userId: z.string().min(1),
+  isAfkChannel: z.boolean().optional(),
+});
+
+const moderateParticipantBodySchema = z
+  .object({
+    serverMuted: z.boolean().optional(),
+    serverDeafened: z.boolean().optional(),
+  })
+  .strict();
+
+const leaveSpaceVoiceBodySchema = z.object({
   userId: z.string().min(1),
 });
 
@@ -132,7 +143,10 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     });
   });
 
-  fastify.post<{ Params: { spaceId: string; chId: string }; Body: { userId: string } }>(
+  fastify.post<{
+    Params: { spaceId: string; chId: string };
+    Body: { userId: string; isAfkChannel?: boolean };
+  }>(
     '/internal/spaces/:spaceId/channels/:chId/join',
     async (request, reply) => {
       const { spaceId, chId } = request.params;
@@ -144,98 +158,63 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
       if (!parsed.success) {
         throw new AppError(400, 'invalid_payload', 'Valid userId is required');
       }
-      const { userId } = parsed.data;
 
-      // Check channel voice permissions via Redis cache / spaces-service
-      const cacheKey = `space:perm:${spaceId}:${chId}:${userId}`;
-      let isMember = false;
-      let perms = 0n;
-      let resolvedFromCache = false;
+      const result = await fastify.spaceVoiceService.joinSpaceChannel(
+        spaceId,
+        chId,
+        parsed.data.userId,
+        { isAfkChannel: parsed.data.isAfkChannel }
+      );
+      return reply.status(200).send(result);
+    }
+  );
 
-      try {
-        const cached = await fastify.redis.get(cacheKey);
-        if (cached) {
-          const parsedCache = JSON.parse(cached) as { isMember?: boolean; permissions?: string };
-          isMember = Boolean(parsedCache.isMember);
-          perms = parsePermissions(parsedCache.permissions ?? '0');
-          resolvedFromCache = true;
-        }
-      } catch {
-        // Fallback to HTTP check
+  fastify.get<{ Params: { spaceId: string; chId: string } }>(
+    '/internal/spaces/:spaceId/channels/:chId/voice-participants',
+    async (request, reply) => {
+      const { spaceId, chId } = request.params;
+      if (!spaceId || !chId) {
+        throw new AppError(400, 'invalid_payload', 'spaceId and chId are required');
       }
+      const data = await fastify.spaceVoiceService.listEnrichedParticipants(spaceId, chId);
+      return reply.status(200).send(data);
+    }
+  );
 
-      if (!resolvedFromCache) {
-        const base = fastify.config.SPACES_URL.replace(/\/$/, '');
-        const permUrl = `${base}/spaces/${encodeURIComponent(spaceId)}/channels/${encodeURIComponent(
-          chId
-        )}/permissions/${encodeURIComponent(userId)}`;
-
-        let res: Response;
-        try {
-          res = await fetch(permUrl, {
-            method: 'GET',
-            headers: {
-              'x-internal-token': fastify.config.INTERNAL_TOKEN,
-              'Content-Type': 'application/json',
-            },
-            signal: AbortSignal.timeout(3000),
-          });
-        } catch {
-          throw new AppError(503, 'service_unavailable', 'Spaces service unavailable');
-        }
-
-        if (res.status === 403 || res.status === 404) {
-          throw new ForbiddenError('missing_permission', 'User does not have access to this voice channel');
-        }
-        if (!res.ok) {
-          throw new AppError(503, 'service_unavailable', 'Spaces service unavailable');
-        }
-
-        const body = (await res.json()) as { isMember?: boolean; permissions?: string };
-        isMember = Boolean(body.isMember);
-        perms = isMember ? parsePermissions(body.permissions ?? '0') : 0n;
-
-        try {
-          await fastify.redis.set(
-            cacheKey,
-            JSON.stringify({ isMember, permissions: perms.toString() }),
-            'EX',
-            60
-          );
-        } catch {
-          // Ignore cache write error
-        }
+  fastify.post<{
+    Params: { spaceId: string; chId: string; userId: string };
+    Body: { serverMuted?: boolean; serverDeafened?: boolean };
+  }>(
+    '/internal/spaces/:spaceId/channels/:chId/participants/:userId/moderate',
+    async (request, reply) => {
+      const { spaceId, chId, userId } = request.params;
+      if (!spaceId || !chId || !userId) {
+        throw new AppError(400, 'invalid_payload', 'spaceId, chId, and userId are required');
       }
-
-      if (!isMember || !canView(perms) || !canConnectVoice(perms)) {
-        throw new ForbiddenError('missing_permission', 'User lacks CONNECT permission for this voice channel');
+      const parsed = moderateParticipantBodySchema.safeParse(request.body ?? {});
+      if (!parsed.success) {
+        throw new AppError(400, 'invalid_payload', parsed.error.message);
       }
+      const result = await fastify.spaceVoiceService.moderateParticipant(
+        spaceId,
+        chId,
+        userId,
+        parsed.data
+      );
+      return reply.status(200).send({ ok: true, ...result });
+    }
+  );
 
-      const roomName = `space_${spaceId}_channel_${chId}`;
-
-      try {
-        await fastify.livekit.roomService.createRoom({ name: roomName });
-      } catch {
-        // Non-blocking in degraded/test environments; room auto-creates on LiveKit join
+  fastify.post<{ Params: { spaceId: string; chId: string }; Body: { userId: string } }>(
+    '/internal/spaces/:spaceId/channels/:chId/leave',
+    async (request, reply) => {
+      const { spaceId, chId } = request.params;
+      const parsed = leaveSpaceVoiceBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        throw new AppError(400, 'invalid_payload', 'Valid userId is required');
       }
-
-      const token = await fastify.livekit.makeAccessToken({
-        identity: userId,
-        room: roomName,
-        grants: {
-          roomJoin: true,
-          room: roomName,
-          canPublish: canSpeak(perms),
-          canSubscribe: true,
-        },
-      });
-
-      return reply.status(200).send({
-        token,
-        roomName,
-        room_name: roomName,
-        livekitUrl: fastify.config.LIVEKIT_PUBLIC_URL,
-      });
+      await fastify.spaceVoiceService.leaveSpaceChannel(spaceId, chId, parsed.data.userId);
+      return reply.status(204).send();
     }
   );
 };

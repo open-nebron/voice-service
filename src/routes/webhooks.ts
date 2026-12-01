@@ -17,7 +17,8 @@ export const webhooksRoutes: FastifyPluginAsync<WebhooksRoutesOptions> = async (
     fastify.eventsPublisher,
     fastify.livekit.roomService,
     fastify.log,
-    opts.receiver
+    opts.receiver,
+    fastify.spaceVoiceService
   );
 
   // Scoped content type parser for raw body handling
