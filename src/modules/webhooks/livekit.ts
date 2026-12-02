@@ -21,6 +21,8 @@ export class LiveKitWebhookService {
   private readonly roomService: RoomServiceClient;
   private readonly logger: FastifyBaseLogger;
   private readonly spaceVoiceService?: SpaceVoiceService;
+  private readonly coreUrl?: string;
+  private readonly internalToken?: string;
 
   constructor(
     config: Config,
@@ -40,6 +42,8 @@ export class LiveKitWebhookService {
     this.roomService = roomService;
     this.logger = logger;
     this.spaceVoiceService = spaceVoiceService;
+    this.coreUrl = config.CORE_URL;
+    this.internalToken = config.INTERNAL_TOKEN;
   }
 
   async verifyAndParse(rawBody: string, authHeader?: string): Promise<WebhookEvent> {
@@ -47,6 +51,34 @@ export class LiveKitWebhookService {
   }
 
   async processEvent(event: WebhookEvent): Promise<void> {
+    const rawRoomName = event.room?.name || (event as any).ingressInfo?.roomName;
+    if (rawRoomName && rawRoomName.startsWith('live_')) {
+      if (this.coreUrl && this.internalToken) {
+        try {
+          await fetch(`${this.coreUrl.replace(/\/+$/, '')}/internal/live/webhook-room-event`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-internal-token': this.internalToken,
+            },
+            body: JSON.stringify({
+              event: event.event,
+              roomName: rawRoomName,
+              participantIdentity: event.participant?.identity,
+              numParticipants: event.room?.numParticipants,
+            }),
+            signal: AbortSignal.timeout(3000),
+          });
+        } catch (err: any) {
+          this.logger.warn(
+            { err: err?.message, roomName: rawRoomName, event: event.event },
+            'Failed forwarding live stream LiveKit webhook to core-backend'
+          );
+        }
+      }
+      return;
+    }
+
     const spaceRoom = parseSpaceRoomName(event.room?.name);
     if (spaceRoom && this.spaceVoiceService) {
       const uid = event.participant?.identity;
