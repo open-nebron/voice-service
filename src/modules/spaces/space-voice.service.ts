@@ -366,7 +366,11 @@ export class SpaceVoiceService {
       canPublishSources.push(TrackSource.MICROPHONE);
     }
     if (canPublishVideo) {
-      canPublishSources.push(TrackSource.CAMERA, TrackSource.SCREEN_SHARE);
+      canPublishSources.push(
+        TrackSource.CAMERA,
+        TrackSource.SCREEN_SHARE,
+        TrackSource.SCREEN_SHARE_AUDIO
+      );
     }
     const canPublish = canPublishSources.length > 0;
 

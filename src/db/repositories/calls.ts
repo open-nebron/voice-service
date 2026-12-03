@@ -152,6 +152,11 @@ export class CallsRepository {
     await this.client.execute(query, params, { prepare: true });
   }
 
+  async updateMode(id: string, mode: 'audio' | 'video'): Promise<void> {
+    const query = `UPDATE calls SET mode = ? WHERE id = ?`;
+    await this.client.execute(query, [mode, toCassandraUuid(id)], { prepare: true });
+  }
+
   async findByConversation(conversationId: string, state?: string): Promise<Call | null> {
     if (!uuidValidate(conversationId)) {
       return null;

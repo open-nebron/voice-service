@@ -105,12 +105,22 @@ describe('Video Calls and LiveKit Grants (mode: audio | video)', () => {
     const calleeClaims = await verifyLiveKitToken(calleeToken);
 
     expect(callerClaims.video?.canPublish).toBe(true);
-    expect(callerClaims.video?.canPublishSources).toEqual(['microphone', 'camera', 'screen_share']);
+    expect(callerClaims.video?.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
     expect(callerClaims.video?.canSubscribe).toBe(true);
     expect(callerClaims.video?.roomJoin).toBe(true);
 
     expect(calleeClaims.video?.canPublish).toBe(true);
-    expect(calleeClaims.video?.canPublishSources).toEqual(['microphone', 'camera', 'screen_share']);
+    expect(calleeClaims.video?.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
     expect(calleeClaims.video?.canSubscribe).toBe(true);
     expect(calleeClaims.video?.roomJoin).toBe(true);
   });
@@ -141,7 +151,33 @@ describe('Video Calls and LiveKit Grants (mode: audio | video)', () => {
     const videoRefreshData = videoRefreshRes.json();
     const videoRefreshClaims = await verifyLiveKitToken(videoRefreshData.token);
     expect(videoRefreshClaims.video?.canPublish).toBe(true);
-    expect(videoRefreshClaims.video?.canPublishSources).toEqual(['microphone', 'camera', 'screen_share']);
+    expect(videoRefreshClaims.video?.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
+  });
+
+  // 4. Audio call can upgrade mid-call to video/screen_share via POST /calls/:id/mode
+  it('Audio call upgrades to video & screen share via POST /calls/:id/mode', async () => {
+    const audioCall = await initiateAndAcceptCall('audio');
+    const upgradeRes = await app.inject({
+      method: 'POST',
+      url: `/calls/${audioCall.callId}/mode`,
+      headers: { authorization: `Bearer ${audioCall.callerJwt}` },
+      payload: { mode: 'video' },
+    });
+    expect(upgradeRes.statusCode).toBe(200);
+    const upgradeBody = upgradeRes.json();
+    expect(upgradeBody.call.mode).toBe('video');
+    const upgradedClaims = await verifyLiveKitToken(upgradeBody.token);
+    expect(upgradedClaims.video?.canPublishSources).toEqual([
+      'microphone',
+      'camera',
+      'screen_share',
+      'screen_share_audio',
+    ]);
   });
 
   // 4. Screen share works mid-video-call (via grants, verified by token decode)

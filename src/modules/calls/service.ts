@@ -41,6 +41,17 @@ export class CallsService {
     this.config = config;
   }
 
+  private getPublishSources(mode: 'audio' | 'video'): TrackSource[] {
+    return mode === 'video'
+      ? [
+          TrackSource.MICROPHONE,
+          TrackSource.CAMERA,
+          TrackSource.SCREEN_SHARE,
+          TrackSource.SCREEN_SHARE_AUDIO,
+        ]
+      : [TrackSource.MICROPHONE];
+  }
+
   private async checkRelationships(
     callerId: string,
     calleeId: string
@@ -234,6 +245,8 @@ export class CallsService {
         payload: {
           callId: id,
           calleeId,
+          roomName,
+          startedAt: createdAt.toISOString(),
           mode,
         },
       })
@@ -281,10 +294,7 @@ export class CallsService {
 
     // Generate LiveKit tokens for BOTH caller and callee
     const mode = call.mode || 'audio';
-    const publishSources =
-      mode === 'video'
-        ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE]
-        : [TrackSource.MICROPHONE];
+    const publishSources = this.getPublishSources(mode);
 
     let callerToken: string;
     let calleeToken: string;
@@ -380,6 +390,8 @@ export class CallsService {
           livekitUrl: this.config.LIVEKIT_PUBLIC_URL,
           roomName: call.roomName,
           mode,
+          isGroup: Boolean(call.conversationId),
+          conversationId: call.conversationId || undefined,
         },
       })
     );
@@ -394,6 +406,8 @@ export class CallsService {
           livekitUrl: this.config.LIVEKIT_PUBLIC_URL,
           roomName: call.roomName,
           mode,
+          isGroup: Boolean(call.conversationId),
+          conversationId: call.conversationId || undefined,
         },
       })
     );
@@ -732,10 +746,7 @@ export class CallsService {
 
     try {
       const mode = call.mode || 'audio';
-      const publishSources =
-        mode === 'video'
-          ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE]
-          : [TrackSource.MICROPHONE];
+      const publishSources = this.getPublishSources(mode);
 
       const token = await this.livekit.makeAccessToken({
         identity: userId,
@@ -852,10 +863,7 @@ export class CallsService {
 
     await this.callParticipantsRepo.add(id, hostId, createdAt);
 
-    const publishSources =
-      mode === 'video'
-        ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE]
-        : [TrackSource.MICROPHONE];
+    const publishSources = this.getPublishSources(mode);
 
     const hostToken = await this.livekit.makeAccessToken({
       identity: hostId,
@@ -1003,10 +1011,7 @@ export class CallsService {
     }
 
     const mode = call.mode || 'audio';
-    const publishSources =
-      mode === 'video'
-        ? [TrackSource.MICROPHONE, TrackSource.CAMERA, TrackSource.SCREEN_SHARE]
-        : [TrackSource.MICROPHONE];
+    const publishSources = this.getPublishSources(mode);
 
     const token = await this.livekit.makeAccessToken({
       identity: userId,
@@ -1224,6 +1229,97 @@ export class CallsService {
       }
     }
     return this.callsRepo.findByConversation(conversationId, state);
+  }
+
+  /**
+   * Upgrades or switches an active call's mode (e.g., enabling video / screen share mid-call)
+   * and updates LiveKit participant permissions in place without dropping the room.
+   */
+  async updateCallMode(
+    callId: string,
+    userId: string,
+    mode: 'audio' | 'video'
+  ): Promise<{ call: Call; token: string; livekitUrl: string; roomName: string }> {
+    const call = await this.callsRepo.getById(callId);
+    if (!call) {
+      throw new NotFoundError('call_not_found', 'Call not found');
+    }
+
+    if (call.conversationId) {
+      const isPart = await this.callParticipantsRepo.isParticipant(callId, userId);
+      if (!isPart) {
+        throw new ForbiddenError('not_participant', 'User is not a participant in this call');
+      }
+    } else if (userId !== call.callerId && userId !== call.calleeId) {
+      throw new ForbiddenError('not_participant', 'User is not a participant in this call');
+    }
+
+    if (call.state !== 'ringing' && call.state !== 'accepted') {
+      throw new ConflictError(
+        'invalid_state_transition',
+        `Cannot update mode for call in state '${call.state}'`
+      );
+    }
+
+    await this.callsRepo.updateMode(callId, mode);
+    const updatedCall: Call = { ...call, mode };
+    const publishSources = this.getPublishSources(mode);
+
+    const participantIds = call.conversationId
+      ? await this.callParticipantsRepo.listActive(callId)
+      : [call.callerId, call.calleeId];
+
+    for (const pid of participantIds) {
+      try {
+        await this.livekit.roomService?.updateParticipant(call.roomName, pid, {
+          permission: {
+            canPublish: true,
+            canSubscribe: true,
+            canPublishData: true,
+            canPublishSources: publishSources,
+          },
+        });
+      } catch {
+        // Participant may not be joined to LiveKit room yet
+      }
+    }
+
+    const token = await this.livekit.makeAccessToken({
+      identity: userId,
+      room: call.roomName,
+      ttl: this.config.LIVEKIT_TOKEN_TTL_SECONDS,
+      grants: {
+        roomJoin: true,
+        canPublish: true,
+        canPublishSources: publishSources,
+        canSubscribe: true,
+        room: call.roomName,
+      },
+    });
+
+    const signalMsg = JSON.stringify({
+      type: 'call.mode_changed',
+      payload: {
+        callId,
+        mode,
+        updatedBy: userId,
+        conversationId: call.conversationId || undefined,
+      },
+    });
+
+    if (call.conversationId) {
+      await this.redis.publish(`ws:conv:${call.conversationId}`, signalMsg);
+    }
+    for (const pid of participantIds) {
+      await this.redis.publish(`ws:signal:${pid}`, signalMsg);
+    }
+
+    return {
+      call: updatedCall,
+      token,
+      livekitUrl: this.config.LIVEKIT_PUBLIC_URL,
+      roomName: call.roomName,
+    };
   }
 
   async getActiveCall(userId: string): Promise<Call | null> {

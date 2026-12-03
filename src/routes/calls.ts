@@ -21,6 +21,10 @@ const StartGroupCallBodySchema = z.object({
   mode: z.enum(['audio', 'video']).default('audio').optional(),
 });
 
+const UpdateCallModeBodySchema = z.object({
+  mode: z.enum(['audio', 'video']),
+});
+
 export const callsRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
   // 1. POST /calls (10/min)
   app.post(
@@ -528,6 +532,53 @@ export const callsRoutes: FastifyPluginAsync = async (app: FastifyInstance) => {
       const userId = req.user!.userId;
 
       const result = await app.callsService.endGroupCall(id, userId);
+      return reply.status(200).send(result);
+    }
+  );
+
+  // 13. POST /calls/:id/mode (30/min)
+  app.post(
+    '/calls/:id/mode',
+    {
+      preHandler: app.authenticate,
+      config: {
+        rateLimit: {
+          max: 30,
+          timeWindow: 60000,
+        },
+      },
+      schema: {
+        description: 'Update an active call mode (audio <-> video) and LiveKit publish grants',
+        tags: ['Calls'],
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+          },
+        },
+        body: {
+          type: 'object',
+          required: ['mode'],
+          properties: {
+            mode: { type: 'string', enum: ['audio', 'video'] },
+          },
+        },
+      },
+    },
+    async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const parsedBody = UpdateCallModeBodySchema.safeParse(req.body);
+      if (!parsedBody.success) {
+        return reply.status(400).send({
+          error: {
+            code: 'invalid_payload',
+            message: parsedBody.error.issues[0]?.message || 'Invalid call mode',
+          },
+        });
+      }
+      const userId = req.user!.userId;
+      const result = await app.callsService.updateCallMode(id, userId, parsedBody.data.mode);
       return reply.status(200).send(result);
     }
   );
