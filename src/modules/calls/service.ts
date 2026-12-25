@@ -177,16 +177,8 @@ export class CallsService {
     // 1. Check block / mute via core-backend
     await this.checkRelationships(callerId, calleeId);
 
-    // 2. Check neither party is currently in an active call
-    const [callerActive, calleeActive] = await Promise.all([
-      this.callsRepo.findActiveByUser(callerId),
-      this.callsRepo.findActiveByUser(calleeId),
-    ]);
-
-    if (callerActive || calleeActive) {
-      throw new ConflictError('already_in_call', 'User is already in an active call');
-    }
-
+    // 2. Allow placing calls even if either party has an existing/stale call;
+    //    the callee can choose to accept or reject on their end.
     // 3. Create call record with state='ringing'
     const id = crypto.randomUUID();
     const roomName = id;
@@ -820,11 +812,7 @@ export class CallsService {
       throw new ConflictError('call_already_active', 'An active call already exists in this conversation');
     }
 
-    const hostActive = await this.callsRepo.findActiveByUser(hostId);
-    if (hostActive) {
-      throw new ConflictError('already_in_call', 'User is already in an active call');
-    }
-
+    // Allow placing/starting group calls without blocking on stale active call rows
     const id = crypto.randomUUID();
     const roomName = id;
     const createdAt = new Date();

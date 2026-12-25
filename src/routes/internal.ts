@@ -169,6 +169,11 @@ export const internalRoutes: FastifyPluginAsync = async (fastify) => {
     }
   );
 
+  fastify.get('/internal/spaces/active-voice-users', async (_request, reply) => {
+    const participants = await fastify.spaceVoiceService.listAllActiveParticipants();
+    return reply.status(200).send({ participants });
+  });
+
   fastify.get<{ Params: { spaceId: string; chId: string } }>(
     '/internal/spaces/:spaceId/channels/:chId/voice-participants',
     async (request, reply) => {

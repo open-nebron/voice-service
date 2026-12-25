@@ -254,7 +254,7 @@ export class SpaceVoiceService {
     const roomName = getSpaceRoomName(spaceId, channelId);
     try {
       const lkParticipants = await this.roomService().listParticipants(roomName);
-      if (Array.isArray(lkParticipants) && lkParticipants.length > 0) {
+      if (Array.isArray(lkParticipants)) {
         const lkIds = new Set<string>();
         const nowIso = new Date().toISOString();
         for (const p of lkParticipants) {
@@ -298,7 +298,8 @@ export class SpaceVoiceService {
             .catch(() => undefined);
         }
 
-        // Remove entries that previously connected via LiveKit and subsequently left
+        // Remove entries that previously connected via LiveKit and subsequently left,
+        // including when the final participant disconnects and lkParticipants becomes [].
         for (const [uid, st] of map.entries()) {
           if (st.seenInLivekit && !lkIds.has(uid)) {
             map.delete(uid);
@@ -306,6 +307,9 @@ export class SpaceVoiceService {
               .hdel(participantsKey(spaceId, channelId), uid)
               .catch(() => undefined);
           }
+        }
+        if (map.size === 0) {
+          await this.redis.srem(ACTIVE_ROOMS_KEY, `${spaceId}::${channelId}`).catch(() => undefined);
         }
       }
     } catch {
@@ -676,5 +680,56 @@ export class SpaceVoiceService {
     } catch {
       return [];
     }
+  }
+
+  async listAllActiveParticipants(): Promise<
+    Array<{
+      userId: string;
+      spaceId: string;
+      channelId: string;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }>
+  > {
+    const rooms = await this.getActiveRooms();
+    if (rooms.length === 0) return [];
+    const results: Array<{
+      userId: string;
+      spaceId: string;
+      channelId: string;
+      muted: boolean;
+      deafened: boolean;
+      joinedAt?: string;
+    }> = [];
+    for (const room of rooms) {
+      try {
+        const entries = await this.redis.hgetall(participantsKey(room.spaceId, room.channelId));
+        const ids = Object.keys(entries);
+        if (ids.length === 0) {
+          await this.redis.srem(ACTIVE_ROOMS_KEY, `${room.spaceId}::${room.channelId}`).catch(() => undefined);
+          continue;
+        }
+        for (const [uid, raw] of Object.entries(entries)) {
+          let parsed: Record<string, unknown> = {};
+          try {
+            parsed = JSON.parse(raw) as Record<string, unknown>;
+          } catch {
+            // Ignore malformed entry
+          }
+          results.push({
+            userId: uid,
+            spaceId: room.spaceId,
+            channelId: room.channelId,
+            muted: Boolean(parsed.muted || parsed.serverMuted),
+            deafened: Boolean(parsed.deafened || parsed.serverDeafened),
+            joinedAt: typeof parsed.joinedAt === 'string' ? parsed.joinedAt : undefined,
+          });
+        }
+      } catch {
+        // Ignore single-room read failure
+      }
+    }
+    return results;
   }
 }
