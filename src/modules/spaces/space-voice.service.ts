@@ -7,6 +7,7 @@ import type { Config } from '../../config.js';
 import type { EventsPublisher } from '../events/publisher.js';
 import { AppError, ForbiddenError } from '../../lib/errors.js';
 import type { LiveKitService } from '../../plugins/livekit.js';
+import { getVoicePlatformConfig } from '../../lib/platform-config.js';
 
 export const SPACE_VOICE_VIDEO_LIMIT = 25;
 
@@ -353,8 +354,17 @@ export class SpaceVoiceService {
       throw new ForbiddenError('missing_permission', 'User lacks CONNECT permission for this voice channel');
     }
 
+    const vcfg = await getVoicePlatformConfig(this.redis);
+    if (!vcfg.voice.voiceEnabled) {
+      throw new AppError(503, 'voice_disabled', 'Voice channels are temporarily disabled');
+    }
+
     const mod = await this.getModState(spaceId, userId);
     const currentParticipants = await this.getRawParticipants(spaceId, chId);
+    const alreadyInChannel = currentParticipants.some((p) => p.userId === userId);
+    if (!alreadyInChannel && currentParticipants.length >= vcfg.voice.maxUsersPerVc) {
+      throw new AppError(429, 'voice_channel_full', `Voice channel is full (max ${vcfg.voice.maxUsersPerVc} users)`);
+    }
     const activeVideoCount = currentParticipants.filter(
       (p) => p.userId !== userId && p.video
     ).length;
@@ -362,7 +372,7 @@ export class SpaceVoiceService {
     const isAfk = Boolean(options?.isAfkChannel);
     const canSpeakHere = canSpeak(perms) && !mod.serverMuted && !isAfk;
     const hasVideoPerm = canVideo(perms) && !isAfk;
-    const videoLimitReached = hasVideoPerm && activeVideoCount >= SPACE_VOICE_VIDEO_LIMIT;
+    const videoLimitReached = hasVideoPerm && activeVideoCount >= vcfg.voice.maxVcVideoStreams;
     const canPublishVideo = hasVideoPerm && !videoLimitReached;
 
     const canPublishSources: TrackSource[] = [];

@@ -16,6 +16,7 @@ import {
 } from '../../lib/errors.js';
 import { capture } from '../../lib/analytics.js';
 import { decrementLiveActiveCalls, incrementLiveActiveCalls } from '../../lib/live-call-stats.js';
+import { getVoicePlatformConfig } from '../../lib/platform-config.js';
 
 export class CallsService {
   private readonly callsRepo: CallsRepository;
@@ -953,9 +954,14 @@ export class CallsService {
     const isAlreadyParticipant = await this.callParticipantsRepo.isParticipant(callId, userId);
 
     if (!isAlreadyParticipant) {
+      const vcfg = await getVoicePlatformConfig(this.redis);
+      if (!vcfg.voice.voiceEnabled) {
+        throw new AppError(503, 'voice_disabled', 'Calls are temporarily disabled');
+      }
       const activeCount = await this.callParticipantsRepo.countActive(callId);
-      if (activeCount >= this.config.MAX_GROUP_CALL_PARTICIPANTS) {
-        throw new AppError(429, 'call_full', 'Call is full');
+      const maxParticipants = Math.max(2, vcfg.voice.maxUsersPerGroupCall);
+      if (activeCount >= maxParticipants) {
+        throw new AppError(429, 'call_full', `Call is full (max ${maxParticipants} participants)`);
       }
 
       const joinedAt = new Date();
