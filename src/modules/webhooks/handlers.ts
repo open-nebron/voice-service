@@ -134,7 +134,6 @@ export async function handleParticipantLeft(
       endedBy: null,
       endReason: 'livekit_closed',
     });
-    await decrementLiveActiveCalls(redis);
     if (call.state === 'accepted') {
       await decrementLiveActiveCalls(redis);
     }
@@ -168,7 +167,7 @@ export async function handleParticipantLeft(
     });
 
     logger.info({ callId }, 'livekit participant_left: 0 participants remaining, ended call');
-  } else if (count === 1) {
+  } else if (count === 1 && !call.conversationId) {
     const leftUserId = event.participant?.identity;
     const remainingUserId = leftUserId === call.callerId ? call.calleeId : call.callerId;
 

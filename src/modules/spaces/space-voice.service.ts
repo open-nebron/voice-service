@@ -446,7 +446,7 @@ export class SpaceVoiceService {
       canPublish,
       canPublishVideo,
       videoLimitReached,
-      videoLimit: SPACE_VOICE_VIDEO_LIMIT,
+      videoLimit: vcfg.voice.maxVcVideoStreams,
       serverMuted: mod.serverMuted,
       serverDeafened: mod.serverDeafened,
     };
@@ -551,10 +551,22 @@ export class SpaceVoiceService {
     const roomName = getSpaceRoomName(spaceId, chId);
     try {
       const { permissions } = await this.resolveChannelPermissions(spaceId, chId, userId);
-      const canPublish = !nextMod.serverMuted && canSpeak(permissions);
+      const canSpeakHere = !nextMod.serverMuted && canSpeak(permissions);
+      const canPublishSources: TrackSource[] = [];
+      if (canSpeakHere) canPublishSources.push(TrackSource.MICROPHONE);
+      if (canVideo(permissions)) {
+        canPublishSources.push(
+          TrackSource.CAMERA,
+          TrackSource.SCREEN_SHARE,
+          TrackSource.SCREEN_SHARE_AUDIO
+        );
+      }
+      const canPublish = canPublishSources.length > 0;
       await this.roomService().updateParticipant(roomName, userId, undefined, {
         canPublish,
         canSubscribe: true,
+        canPublishData: true,
+        canPublishSources,
       });
       if (nextMod.serverMuted) {
         const lkList = await this.roomService().listParticipants(roomName);
@@ -579,29 +591,13 @@ export class SpaceVoiceService {
     afkChannelId: string,
     userId: string
   ): Promise<void> {
-    const fromRoom = getSpaceRoomName(spaceId, fromChannelId);
-    const afkRoom = getSpaceRoomName(spaceId, afkChannelId);
-    try {
-      if (typeof (this.roomService() as any).moveParticipant === 'function') {
-        await (this.roomService() as any).moveParticipant(fromRoom, userId, afkRoom);
-      } else {
-        await this.roomService().removeParticipant(fromRoom, userId);
-      }
-    } catch {
-      // Non-fatal in test/degraded LiveKit
-    }
-
     const prevRaw = await this.redis.hget(participantsKey(spaceId, fromChannelId), userId);
     const mod = await this.getModState(spaceId, userId);
     const nowIso = new Date().toISOString();
     const prev = prevRaw ? (JSON.parse(prevRaw) as SpaceVoiceParticipantState) : null;
 
-    await this.redis.hdel(participantsKey(spaceId, fromChannelId), userId).catch(() => undefined);
-    const remaining = await this.redis.hlen(participantsKey(spaceId, fromChannelId)).catch(() => 0);
-    if (remaining === 0) {
-      await this.redis.srem(ACTIVE_ROOMS_KEY, `${spaceId}::${fromChannelId}`).catch(() => undefined);
-    }
-
+    // Insert into AFK room BEFORE removing from LiveKit so participant_left webhook
+    // doesn't observe 0 presence across rooms and clear moderation state.
     const afkState: SpaceVoiceParticipantState = {
       userId,
       muted: true,
@@ -617,6 +613,24 @@ export class SpaceVoiceService {
       .hset(participantsKey(spaceId, afkChannelId), userId, JSON.stringify(afkState))
       .catch(() => undefined);
     await this.redis.sadd(ACTIVE_ROOMS_KEY, `${spaceId}::${afkChannelId}`).catch(() => undefined);
+
+    const fromRoom = getSpaceRoomName(spaceId, fromChannelId);
+    const afkRoom = getSpaceRoomName(spaceId, afkChannelId);
+    try {
+      if (typeof (this.roomService() as any).moveParticipant === 'function') {
+        await (this.roomService() as any).moveParticipant(fromRoom, userId, afkRoom);
+      } else {
+        await this.roomService().removeParticipant(fromRoom, userId);
+      }
+    } catch {
+      // Non-fatal in test/degraded LiveKit
+    }
+
+    await this.redis.hdel(participantsKey(spaceId, fromChannelId), userId).catch(() => undefined);
+    const remaining = await this.redis.hlen(participantsKey(spaceId, fromChannelId)).catch(() => 0);
+    if (remaining === 0) {
+      await this.redis.srem(ACTIVE_ROOMS_KEY, `${spaceId}::${fromChannelId}`).catch(() => undefined);
+    }
 
     await this.emitStateEvent({
       spaceId,

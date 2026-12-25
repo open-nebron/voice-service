@@ -489,18 +489,17 @@ export class CallsService {
       },
     });
 
-    // Publish to ws:signal:{callerId}
-    await this.redis.publish(
-      `ws:signal:${call.callerId}`,
-      JSON.stringify({
-        type: 'call.rejected',
-        payload: {
-          callId,
-          calleeId: call.calleeId,
-          reason,
-        },
-      })
-    );
+    // Publish to ws:signal:{callerId} and callee's other devices
+    const rejectedMsg = JSON.stringify({
+      type: 'call.rejected',
+      payload: {
+        callId,
+        calleeId: call.calleeId,
+        reason,
+      },
+    });
+    await this.redis.publish(`ws:signal:${call.callerId}`, rejectedMsg);
+    await this.redis.publish(`ws:signal:${call.calleeId}`, rejectedMsg);
 
     capture(userId, 'call_rejected', { callId, reason });
 
@@ -1152,6 +1151,9 @@ export class CallsService {
       endedBy: hostId,
       endReason: 'host_ended',
     });
+    if (call.state === 'accepted') {
+      await decrementLiveActiveCalls(this.redis);
+    }
 
     const remaining = await this.callParticipantsRepo.listActive(callId);
     for (const pId of remaining) {
