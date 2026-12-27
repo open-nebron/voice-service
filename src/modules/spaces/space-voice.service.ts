@@ -206,6 +206,13 @@ export class SpaceVoiceService {
       // Ignore
     }
 
+    // Bot participants use identities like "bot:<botId>", which do not exist in
+    // core-backend's /users/:id endpoint. Return cached profile (populated from
+    // LiveKit metadata) or fallback without making a failing HTTP call.
+    if (userId.startsWith('bot:')) {
+      return fallback;
+    }
+
     if (!this.config.CORE_URL || !this.config.INTERNAL_TOKEN) {
       return fallback;
     }
@@ -325,8 +332,59 @@ export class SpaceVoiceService {
     channelId: string
   ): Promise<{ participants: EnrichedVoiceParticipant[]; count: number }> {
     const raw = await this.getRawParticipants(spaceId, channelId);
+
+    // Resolve display names for bot participants ("bot:<botId>") from LiveKit
+    // participant info, since bot-gateway embeds the real botName in the token.
+    const botMetaByIdentity = new Map<string, { name: string; avatarUrl: string | null }>();
+    if (raw.some((p) => p.userId.startsWith('bot:'))) {
+      try {
+        const lkParticipants = await this.roomService().listParticipants(
+          getSpaceRoomName(spaceId, channelId)
+        );
+        for (const lp of lkParticipants) {
+          if (!lp.identity || !lp.identity.startsWith('bot:')) continue;
+          const displayName = (lp.name ?? '').trim();
+          if (!displayName) continue;
+          let avatarUrl: string | null = null;
+          if (lp.metadata) {
+            try {
+              const meta = JSON.parse(lp.metadata) as { avatarUrl?: string | null };
+              if (typeof meta.avatarUrl === 'string' && meta.avatarUrl.trim()) {
+                avatarUrl = meta.avatarUrl.trim();
+              }
+            } catch {
+              // Ignore malformed metadata
+            }
+          }
+          botMetaByIdentity.set(lp.identity, { name: displayName, avatarUrl });
+        }
+      } catch {
+        // Fallback to cached profile if LiveKit listParticipants fails
+      }
+    }
+
     const enriched = await Promise.all(
       raw.map(async (p) => {
+        const lkBot = botMetaByIdentity.get(p.userId);
+        if (lkBot) {
+          const botProfile = {
+            userId: p.userId,
+            username: lkBot.name,
+            name: lkBot.name,
+            avatarUrl: lkBot.avatarUrl,
+            verified: false,
+          };
+          await this.redis
+            .set(`profile:${p.userId}`, JSON.stringify(botProfile), 'EX', 300)
+            .catch(() => undefined);
+          return {
+            ...p,
+            username: botProfile.username,
+            name: botProfile.name,
+            avatarUrl: botProfile.avatarUrl,
+            verified: botProfile.verified,
+          };
+        }
         const profile = await this.loadProfileSummary(p.userId);
         return {
           ...p,
